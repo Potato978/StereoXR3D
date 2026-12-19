@@ -11,7 +11,8 @@ uniform float uConvergence;       // -0.5 to 0.5 (zero-parallax plane)
 uniform float uEdgeBlurStrength;  // 0.0 to 1.0 (disocclusion hole-fill / edge softening)
 uniform float uInvertDepth;       // 0.0 or 1.0
 uniform float uSwapEyes;          // 0.0 or 1.0
-uniform float uBypassAiSbs;       // 0.0 = AI DIBR, 1.0 = native SBS passthrough
+uniform int uInputFormatMode;     // 0 = AI 2D->3D DIBR, 1 = Native SBS, 2 = OU->SBS, 3 = 2D Mirror
+uniform float uStereoShift;       // -0.15 to +0.15 horizontal alignment shift for SBS/OU
 uniform int uAspectMode;          // 0 = Fit, 1 = 16:9 Lock, 2 = Stretch
 uniform float uSourceAspect;      // width / height of source frame
 uniform float uTargetEyeAspect;   // width / height of single eye viewport
@@ -30,11 +31,11 @@ float sampleFilteredDepth(vec2 uv) {
     return mix(d, 1.0 - d, uInvertDepth);
 }
 
-vec2 applyAspect(vec2 eyeUv) {
+vec2 applyAspect(vec2 eyeUv, float effectiveSourceAspect) {
     if (uAspectMode == 2) {
         return eyeUv; // Stretch
     }
-    float desiredAspect = (uAspectMode == 1) ? (16.0 / 9.0) : uSourceAspect;
+    float desiredAspect = (uAspectMode == 1) ? (16.0 / 9.0) : effectiveSourceAspect;
     if (desiredAspect <= 0.01 || uTargetEyeAspect <= 0.01) {
         return eyeUv;
     }
@@ -52,29 +53,54 @@ void main() {
     float isRightHalf = step(0.5, vTexCoord.x);
     vec2 eyeUv = vec2(fract(vTexCoord.x * 2.0), vTexCoord.y);
 
-    // Effective eye sign (-1.0 for left eye, +1.0 for right eye)
+    // Effective eye index (0.0 = left eye, 1.0 = right eye)
     float eyeIndex = mix(isRightHalf, 1.0 - isRightHalf, uSwapEyes);
     float eyeSign = mix(-1.0, 1.0, eyeIndex);
 
-    // Native SBS bypass mode passes source halves directly through
-    if (uBypassAiSbs > 0.5) {
-        vec2 fitted = applyAspect(eyeUv);
+    // Mode 1: Native SBS passthrough with alignment shift
+    if (uInputFormatMode == 1) {
+        vec2 fitted = applyAspect(eyeUv, uSourceAspect * 0.5);
         if (fitted.x < 0.0 || fitted.x > 1.0 || fitted.y < 0.0 || fitted.y > 1.0) {
             gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
             return;
         }
-        vec2 sbsUv = vec2(eyeIndex * 0.5 + fitted.x * 0.5, fitted.y);
+        float shiftedX = clamp(fitted.x + uStereoShift * eyeSign, 0.0, 1.0);
+        vec2 sbsUv = vec2(eyeIndex * 0.5 + shiftedX * 0.5, fitted.y);
         gl_FragColor = texture2D(uColorTex, sbsUv);
         return;
     }
 
-    vec2 baseUv = applyAspect(eyeUv);
+    // Mode 2: Over-Under (Top-Bottom) to SBS real-time conversion with alignment shift
+    if (uInputFormatMode == 2) {
+        vec2 fitted = applyAspect(eyeUv, uSourceAspect * 2.0);
+        if (fitted.x < 0.0 || fitted.x > 1.0 || fitted.y < 0.0 || fitted.y > 1.0) {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+        }
+        float shiftedX = clamp(fitted.x + uStereoShift * eyeSign, 0.0, 1.0);
+        vec2 ouUv = vec2(shiftedX, eyeIndex * 0.5 + fitted.y * 0.5);
+        gl_FragColor = texture2D(uColorTex, ouUv);
+        return;
+    }
+
+    // Mode 3: Pure 2D mono mirrored into both eyes
+    if (uInputFormatMode == 3) {
+        vec2 fitted = applyAspect(eyeUv, uSourceAspect);
+        if (fitted.x < 0.0 || fitted.x > 1.0 || fitted.y < 0.0 || fitted.y > 1.0) {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+        }
+        gl_FragColor = texture2D(uColorTex, fitted);
+        return;
+    }
+
+    // Mode 0: AI 2D -> 3D DIBR warping
+    vec2 baseUv = applyAspect(eyeUv, uSourceAspect);
     if (baseUv.x < 0.0 || baseUv.x > 1.0 || baseUv.y < 0.0 || baseUv.y > 1.0) {
         gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
-    // Two-pass iterative backward DIBR refinement to reduce tearing artifacts
     float maxShift = 0.022 * uDepthStrength;
     float d0 = sampleFilteredDepth(baseUv);
     float disp0 = (d0 - 0.5 - uConvergence) * maxShift * eyeSign;
@@ -82,9 +108,8 @@ void main() {
 
     float d1 = sampleFilteredDepth(estUv);
     float disp1 = (d1 - 0.5 - uConvergence) * maxShift * eyeSign;
-    vec2 warpedUv = vec2(baseUv.x - disp1, baseUv.y);
+    vec2 warpedUv = vec2(baseUv.x - disp1 + uStereoShift * eyeSign, baseUv.y);
 
-    // Subtle hole-fill blend across high depth gradients (disocclusion boundaries)
     float grad = abs(d1 - d0);
     vec2 clampedUv = clamp(warpedUv, 0.0, 1.0);
     vec4 color = texture2D(uColorTex, clampedUv);
@@ -96,7 +121,6 @@ void main() {
         color = mix(color, neighbor, blend);
     }
 
-    // Soft vignette on out-of-bounds horizontal warp to avoid hard border clamping lines
     float edgeMask = 1.0;
     if (warpedUv.x < 0.0) {
         edgeMask = clamp(1.0 + warpedUv.x * 18.0, 0.0, 1.0);

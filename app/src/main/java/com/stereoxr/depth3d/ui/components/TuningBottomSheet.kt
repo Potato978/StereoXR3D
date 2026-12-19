@@ -40,10 +40,12 @@ import com.stereoxr.depth3d.core.model.AspectRatioMode
 import com.stereoxr.depth3d.core.model.DepthModelId
 import com.stereoxr.depth3d.core.model.HardwareDelegate
 import com.stereoxr.depth3d.core.model.SbsOutputMode
+import com.stereoxr.depth3d.core.model.StereoInputFormat
 import com.stereoxr.depth3d.core.model.StereoPresets
 import com.stereoxr.depth3d.core.model.StereoSettings
 import com.stereoxr.depth3d.core.model.TelemetryState
 import com.stereoxr.depth3d.ui.theme.XrCyan
+import com.stereoxr.depth3d.ui.theme.XrEmerald
 import com.stereoxr.depth3d.ui.theme.XrOutline
 import com.stereoxr.depth3d.ui.theme.XrSurfaceGlass
 import com.stereoxr.depth3d.ui.theme.XrTextPrimary
@@ -57,6 +59,7 @@ fun TuningBottomSheet(
     telemetry: TelemetryState,
     isModelDownloaded: Boolean,
     onSettingsChange: (StereoSettings) -> Unit,
+    onToggleXrealUsbMode: (Boolean) -> Unit,
     onDownloadModel: (DepthModelId) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -84,6 +87,47 @@ fun TuningBottomSheet(
                 fontWeight = FontWeight.Bold
             )
 
+            // XREAL Air 2 / Air 2 Pro / One USB Mode Switching
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0x66182233), RoundedCornerShape(12.dp))
+                    .border(1.dp, XrOutline, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "XREAL Glasses USB 3D Mode",
+                            color = XrTextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = telemetry.xrealUsbModelName,
+                            color = if (telemetry.xrealUsbConnected) XrEmerald else XrTextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = settings.xrealUsb3dMode,
+                        onCheckedChange = { enable3d ->
+                            onToggleXrealUsbMode(enable3d)
+                        }
+                    )
+                }
+                Text(
+                    text = telemetry.xrealUsbStatus,
+                    color = XrTextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+
             // Quick Presets
             Text("Presets", color = XrTextSecondary, fontSize = 12.sp)
             Row(
@@ -103,8 +147,28 @@ fun TuningBottomSheet(
 
             HorizontalDivider(color = XrOutline)
 
-            // Stereoscopic Sliders
-            Text("Stereoscopic Output", color = XrCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            // Input Format & Stereoscopic Output
+            Text("Input Format & Output", color = XrCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StereoInputFormat.entries.forEach { format ->
+                    FilterChip(
+                        selected = settings.inputFormat == format,
+                        onClick = { onSettingsChange(settings.copy(inputFormat = format)) },
+                        label = { Text(format.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+            Text(
+                text = "Active format: ${telemetry.detectedFormatLabel} · Aspect: ${telemetry.videoAspectLabel}",
+                color = XrTextSecondary,
+                fontSize = 11.sp
+            )
 
             LabeledSlider(
                 label = "3D Intensity / Separation",
@@ -123,6 +187,16 @@ fun TuningBottomSheet(
                 range = -0.5f..0.5f,
                 onValueChange = {
                     onSettingsChange(settings.copy(convergence = it, activePresetName = "Custom"))
+                }
+            )
+
+            LabeledSlider(
+                label = "SBS / OU Alignment Shift",
+                valueText = String.format(Locale.US, "%+.3f", settings.stereoShift),
+                value = settings.stereoShift,
+                range = -0.15f..0.15f,
+                onValueChange = {
+                    onSettingsChange(settings.copy(stereoShift = it, activePresetName = "Custom"))
                 }
             )
 
@@ -216,7 +290,7 @@ fun TuningBottomSheet(
                 ) {
                     Text(
                         text = if (isModelDownloaded) "Weights ready locally" else "Weights not downloaded (Fallback active)",
-                        color = if (isModelDownloaded) Color(0xFF34D399) else XrTextSecondary,
+                        color = if (isModelDownloaded) XrEmerald else XrTextSecondary,
                         fontSize = 12.sp
                     )
                     Button(

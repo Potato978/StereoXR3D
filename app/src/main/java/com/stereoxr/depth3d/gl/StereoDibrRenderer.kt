@@ -7,6 +7,7 @@ import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.os.SystemClock
 import com.stereoxr.depth3d.R
+import com.stereoxr.depth3d.core.model.StereoInputFormat
 import com.stereoxr.depth3d.core.model.StereoSettings
 import com.stereoxr.depth3d.depth.DepthMap
 import java.nio.ByteBuffer
@@ -28,6 +29,7 @@ class StereoDibrRenderer(
 
     private val pendingFrame = AtomicReference<PendingFrame?>(null)
     private val settingsRef = AtomicReference(StereoSettings())
+    private val resolvedFormatRef = AtomicReference(StereoInputFormat.AI_2D_TO_3D)
 
     private var program = 0
     private var colorTexId = 0
@@ -46,7 +48,8 @@ class StereoDibrRenderer(
     private var uEdgeBlurStrengthLoc = -1
     private var uInvertDepthLoc = -1
     private var uSwapEyesLoc = -1
-    private var uBypassAiSbsLoc = -1
+    private var uInputFormatModeLoc = -1
+    private var uStereoShiftLoc = -1
     private var uAspectModeLoc = -1
     private var uSourceAspectLoc = -1
     private var uTargetEyeAspectLoc = -1
@@ -65,6 +68,10 @@ class StereoDibrRenderer(
 
     fun updateSettings(settings: StereoSettings) {
         settingsRef.set(settings)
+    }
+
+    fun updateResolvedFormat(format: StereoInputFormat) {
+        resolvedFormatRef.set(format)
     }
 
     fun submitFrame(colorBitmap: Bitmap, depthMap: DepthMap) {
@@ -86,7 +93,8 @@ class StereoDibrRenderer(
         uEdgeBlurStrengthLoc = GLES20.glGetUniformLocation(program, "uEdgeBlurStrength")
         uInvertDepthLoc = GLES20.glGetUniformLocation(program, "uInvertDepth")
         uSwapEyesLoc = GLES20.glGetUniformLocation(program, "uSwapEyes")
-        uBypassAiSbsLoc = GLES20.glGetUniformLocation(program, "uBypassAiSbs")
+        uInputFormatModeLoc = GLES20.glGetUniformLocation(program, "uInputFormatMode")
+        uStereoShiftLoc = GLES20.glGetUniformLocation(program, "uStereoShift")
         uAspectModeLoc = GLES20.glGetUniformLocation(program, "uAspectMode")
         uSourceAspectLoc = GLES20.glGetUniformLocation(program, "uSourceAspect")
         uTargetEyeAspectLoc = GLES20.glGetUniformLocation(program, "uTargetEyeAspect")
@@ -156,6 +164,8 @@ class StereoDibrRenderer(
         }
 
         val s = settingsRef.get()
+        val mode = s.effectiveShaderMode(resolvedFormatRef.get())
+
         GLES20.glUseProgram(program)
 
         quadVertices.position(0)
@@ -179,7 +189,8 @@ class StereoDibrRenderer(
         GLES20.glUniform1f(uEdgeBlurStrengthLoc, s.edgeBlurStrength.coerceIn(0f, 1f))
         GLES20.glUniform1f(uInvertDepthLoc, if (s.invertDepth) 1f else 0f)
         GLES20.glUniform1f(uSwapEyesLoc, if (s.swapEyes) 1f else 0f)
-        GLES20.glUniform1f(uBypassAiSbsLoc, if (s.bypassAiForNativeSbs) 1f else 0f)
+        GLES20.glUniform1i(uInputFormatModeLoc, mode)
+        GLES20.glUniform1f(uStereoShiftLoc, s.stereoShift.coerceIn(-0.15f, 0.15f))
         GLES20.glUniform1i(uAspectModeLoc, s.aspectMode.shaderValue)
         GLES20.glUniform1f(uSourceAspectLoc, sourceAspect)
 

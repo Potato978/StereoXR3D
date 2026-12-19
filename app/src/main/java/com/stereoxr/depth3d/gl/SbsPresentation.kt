@@ -7,6 +7,7 @@ import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.view.Display
 import android.view.WindowManager
+import com.stereoxr.depth3d.core.model.StereoInputFormat
 import com.stereoxr.depth3d.core.model.StereoSettings
 import com.stereoxr.depth3d.depth.DepthMap
 
@@ -46,6 +47,10 @@ class SbsPresentation(
             settings.sbsOutputMode.outputWidth,
             settings.sbsOutputMode.outputHeight
         )
+    }
+
+    fun updateResolvedFormat(format: StereoInputFormat) {
+        renderer?.updateResolvedFormat(format)
     }
 
     fun submitFrame(colorBitmap: Bitmap, depthMap: DepthMap) {

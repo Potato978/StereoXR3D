@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +28,7 @@ import com.stereoxr.depth3d.capture.ScreenCaptureService
 import com.stereoxr.depth3d.capture.ShizukuHelper
 import com.stereoxr.depth3d.core.data.SettingsRepository
 import com.stereoxr.depth3d.core.model.DepthModelId
+import com.stereoxr.depth3d.core.model.StereoInputFormat
 import com.stereoxr.depth3d.core.model.StereoSettings
 import com.stereoxr.depth3d.core.model.TelemetryState
 import com.stereoxr.depth3d.core.perf.ThermalMonitor
@@ -36,9 +38,11 @@ import com.stereoxr.depth3d.depth.ModelDownloader
 import com.stereoxr.depth3d.gl.SbsPresentation
 import com.stereoxr.depth3d.gl.StereoDibrRenderer
 import com.stereoxr.depth3d.media.LocalVideoPlayerController
+import com.stereoxr.depth3d.media.StereoFormatDetector
 import com.stereoxr.depth3d.media.WebFrameCaptureController
 import com.stereoxr.depth3d.ui.screens.MainScreen
 import com.stereoxr.depth3d.ui.theme.StereoXRTheme
+import com.stereoxr.depth3d.usb.XrealUsbController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,14 +58,17 @@ class MainActivity : ComponentActivity() {
     private lateinit var previewRenderer: StereoDibrRenderer
     private lateinit var webController: WebFrameCaptureController
     private lateinit var videoController: LocalVideoPlayerController
+    private lateinit var xrealUsbController: XrealUsbController
     private lateinit var displayManager: DisplayManager
 
     private var externalPresentation: SbsPresentation? = null
 
     private val settingsState = MutableStateFlow(StereoSettings())
     private val telemetryState = MutableStateFlow(TelemetryState())
+    private val recentStreamsState = MutableStateFlow<List<String>>(emptyList())
     private var selectedMediaUri by mutableStateOf<Uri?>(null)
     private var modelDownloaded by mutableStateOf(false)
+    private var currentSourceName: String? = null
 
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -89,10 +96,11 @@ class MainActivity : ComponentActivity() {
     ) { uri ->
         if (uri != null) {
             val mime = contentResolver.getType(uri).orEmpty()
+            currentSourceName = uri.lastPathSegment ?: uri.toString()
             if (mime.startsWith("image/")) {
                 handleStaticImage(uri)
             } else {
-                selectedMediaUri = uri
+                openVideoWithResume(uri)
             }
         }
     }
@@ -105,6 +113,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         settingsRepository = SettingsRepository(applicationContext)
         thermalMonitor = ThermalMonitor(applicationContext)
@@ -143,8 +152,22 @@ class MainActivity : ComponentActivity() {
             context = this,
             onFrameCaptured = { frame ->
                 depthPipeline.submitFrame(frame, settingsState.value)
+            },
+            onVideoSizeDetected = { w, h ->
+                applyDetectedFormat(currentSourceName, w, h)
             }
         )
+
+        xrealUsbController = XrealUsbController(applicationContext) { usbSnap ->
+            telemetryState.update {
+                it.copy(
+                    xrealUsbConnected = usbSnap.connected,
+                    xrealUsbModelName = usbSnap.modelName,
+                    xrealUsbStatus = usbSnap.statusMessage
+                )
+            }
+        }
+        xrealUsbController.start()
 
         ScreenCaptureService.frameListener = { frame ->
             depthPipeline.submitFrame(frame, settingsState.value)
@@ -161,12 +184,18 @@ class MainActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
+            settingsRepository.recentStreamsFlow.collect { list ->
+                recentStreamsState.value = list
+            }
+        }
+
+        lifecycleScope.launch {
             ScreenCaptureService.isRunning.collect { running ->
                 telemetryState.update { it.copy(isScreenCaptureRunning = running) }
             }
         }
 
-        // Periodic thermal & Shizuku telemetry refresh
+        // Periodic thermal, Shizuku & resume-position persistence
         lifecycleScope.launch {
             while (true) {
                 val thermal = thermalMonitor.currentStatus()
@@ -177,7 +206,16 @@ class MainActivity : ComponentActivity() {
                         shizukuAvailable = ShizukuHelper.isShizukuRunning()
                     )
                 }
-                delay(1500L)
+
+                val pb = videoController.playbackState.value
+                if (pb.currentMediaKey.isNotBlank() && pb.positionMs > 2_000L) {
+                    settingsRepository.saveVideoResume(
+                        mediaKey = pb.currentMediaKey,
+                        positionMs = pb.positionMs,
+                        format = settingsState.value.inputFormat
+                    )
+                }
+                delay(2000L)
             }
         }
 
@@ -188,10 +226,14 @@ class MainActivity : ComponentActivity() {
             StereoXRTheme {
                 val settings by settingsState.collectAsState()
                 val telemetry by telemetryState.collectAsState()
+                val playback by videoController.playbackState.collectAsState()
+                val recentStreams by recentStreamsState.collectAsState()
 
                 MainScreen(
                     settings = settings,
                     telemetry = telemetry,
+                    playback = playback,
+                    recentStreams = recentStreams,
                     renderer = previewRenderer,
                     webController = webController,
                     videoController = videoController,
@@ -204,16 +246,86 @@ class MainActivity : ComponentActivity() {
                         modelDownloaded = ModelCatalog.isModelAvailable(applicationContext, updated.modelId)
                         depthPipeline.ensureConfigured(updated)
                         lifecycleScope.launch { settingsRepository.save(updated) }
+                        if (updated.inputFormat != StereoInputFormat.AUTO) {
+                            previewRenderer.updateResolvedFormat(updated.inputFormat)
+                            externalPresentation?.updateResolvedFormat(updated.inputFormat)
+                            telemetryState.update { it.copy(detectedFormatLabel = updated.inputFormat.label) }
+                        }
+                    },
+                    onToggleXrealUsbMode = { enable3d ->
+                        val usbSnap = xrealUsbController.setDisplayMode(enable3d)
+                        val updated = settingsState.value.copy(xrealUsb3dMode = enable3d)
+                        settingsState.value = updated
+                        telemetryState.update {
+                            it.copy(
+                                xrealUsbConnected = usbSnap.connected,
+                                xrealUsbModelName = usbSnap.modelName,
+                                xrealUsbStatus = usbSnap.statusMessage,
+                                statusBanner = usbSnap.statusMessage
+                            )
+                        }
+                        lifecycleScope.launch { settingsRepository.save(updated) }
                     },
                     onStartScreenCapture = { requestScreenCapture() },
                     onStopScreenCapture = { ScreenCaptureService.stop(this) },
                     onPickLocalMedia = {
                         mediaPickerLauncher.launch(arrayOf("video/*", "image/*"))
                     },
+                    onPlayNetworkStream = { url ->
+                        openNetworkStreamWithResume(url)
+                    },
                     onDownloadModel = { modelId -> triggerModelDownload(modelId) },
                     onRequestShizuku = { ShizukuHelper.requestPermissionIfNeeded() }
                 )
             }
+        }
+    }
+
+    private fun openVideoWithResume(uri: Uri) {
+        lifecycleScope.launch {
+            val saved = settingsRepository.loadVideoResume(uri.toString())
+            if (saved != null && saved.inputFormat != StereoInputFormat.AUTO) {
+                val updated = settingsState.value.copy(inputFormat = saved.inputFormat)
+                settingsState.value = updated
+                previewRenderer.updateSettings(updated)
+                externalPresentation?.updateSettings(updated)
+            }
+            selectedMediaUri = uri
+            videoController.loadUri(uri, startPositionMs = saved?.positionMs ?: 0L)
+            applyDetectedFormat(uri.lastPathSegment ?: uri.toString(), 0, 0)
+        }
+    }
+
+    private fun openNetworkStreamWithResume(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
+        currentSourceName = trimmed
+        lifecycleScope.launch {
+            settingsRepository.addRecentStreamUrl(trimmed)
+            val saved = settingsRepository.loadVideoResume(trimmed)
+            videoController.loadNetworkStream(trimmed, startPositionMs = saved?.positionMs ?: 0L)
+            applyDetectedFormat(trimmed, 0, 0)
+            telemetryState.update { it.copy(statusBanner = "Streaming: ${trimmed.take(48)}") }
+        }
+    }
+
+    private fun applyDetectedFormat(sourceName: String?, width: Int, height: Int) {
+        val detected = StereoFormatDetector.detect(sourceName, width, height)
+        val aspectLabel = StereoFormatDetector.formatAspectLabel(width, height)
+        if (settingsState.value.inputFormat == StereoInputFormat.AUTO) {
+            previewRenderer.updateResolvedFormat(detected)
+            externalPresentation?.updateResolvedFormat(detected)
+        }
+        val activeLabel = if (settingsState.value.inputFormat == StereoInputFormat.AUTO) {
+            "Auto (${detected.label})"
+        } else {
+            settingsState.value.inputFormat.label
+        }
+        telemetryState.update {
+            it.copy(
+                detectedFormatLabel = activeLabel,
+                videoAspectLabel = aspectLabel
+            )
         }
     }
 
@@ -230,6 +342,7 @@ class MainActivity : ComponentActivity() {
                     bitmap.height.coerceAtMost(540),
                     true
                 )
+                applyDetectedFormat(uri.lastPathSegment, scaled.width, scaled.height)
                 depthPipeline.submitFrame(scaled, settingsState.value)
             }
         }
@@ -301,6 +414,7 @@ class MainActivity : ComponentActivity() {
         displayManager.unregisterDisplayListener(displayListener)
         externalPresentation?.dismiss()
         externalPresentation = null
+        xrealUsbController.close()
         depthPipeline.close()
         videoController.close()
         super.onDestroy()
