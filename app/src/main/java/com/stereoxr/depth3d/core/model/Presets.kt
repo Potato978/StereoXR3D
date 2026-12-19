@@ -9,16 +9,17 @@ data class StereoPreset(
 object StereoPresets {
     val ANIME_SHARP = StereoPreset(
         name = "Anime / Sharp",
-        description = "Crisp line separation, minimal blur, 384px DA-V2",
+        description = "Crisp line separation, strong 3D pop, fast 256px",
         apply = { current ->
             current.copy(
                 modelId = DepthModelId.DEPTH_ANYTHING_V2_SMALL_INT8,
                 targetFps = 30,
-                inferenceResolution = 384,
-                temporalSmoothing = 0.45f,
+                inferenceResolution = 252,
+                temporalSmoothing = 0.40f,
                 edgeBlurStrength = 0.20f,
-                depthStrengthPercent = 125f,
+                depthStrengthPercent = 135f,
                 convergence = 0.04f,
+                aspectMode = AspectRatioMode.FILL_16_9,
                 invertDepth = false,
                 activePresetName = "Anime / Sharp"
             )
@@ -32,11 +33,12 @@ object StereoPresets {
             current.copy(
                 modelId = DepthModelId.DEPTH_ANYTHING_V2_SMALL_INT8,
                 targetFps = 30,
-                inferenceResolution = 384,
-                temporalSmoothing = 0.78f,
-                edgeBlurStrength = 0.65f,
-                depthStrengthPercent = 100f,
+                inferenceResolution = 252,
+                temporalSmoothing = 0.72f,
+                edgeBlurStrength = 0.55f,
+                depthStrengthPercent = 115f,
                 convergence = 0.0f,
+                aspectMode = AspectRatioMode.FILL_16_9,
                 invertDepth = false,
                 activePresetName = "Live Action / Smooth"
             )
@@ -52,10 +54,11 @@ object StereoPresets {
                 targetFps = 30,
                 captureTargetFps = 30,
                 inferenceResolution = 256,
-                temporalSmoothing = 0.70f,
-                edgeBlurStrength = 0.40f,
-                depthStrengthPercent = 90f,
+                temporalSmoothing = 0.65f,
+                edgeBlurStrength = 0.35f,
+                depthStrengthPercent = 100f,
                 convergence = 0.0f,
+                aspectMode = AspectRatioMode.FILL_16_9,
                 invertDepth = false,
                 activePresetName = "Low-Power 30fps"
             )

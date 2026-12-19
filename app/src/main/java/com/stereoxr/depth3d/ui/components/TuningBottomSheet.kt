@@ -343,9 +343,9 @@ fun TuningBottomSheet(
                 }
             }
 
-            Text("Inference Input Resolution", color = XrTextSecondary, fontSize = 12.sp)
+            Text("Inference Resolution (DA-V2 snaps to 14px patches; MiDaS fixed 256px)", color = XrTextSecondary, fontSize = 11.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(256, 384, 518).forEach { res ->
+                listOf(252, 392, 518).forEach { res ->
                     FilterChip(
                         selected = settings.inferenceResolution == res,
                         onClick = { onSettingsChange(settings.copy(inferenceResolution = res)) },

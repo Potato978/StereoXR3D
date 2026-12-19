@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            ScreenCaptureService.cropYFraction = settingsState.value.mirrorCropY
             ScreenCaptureService.start(
                 context = this,
                 resultCode = result.resultCode,
@@ -126,9 +127,13 @@ class MainActivity : ComponentActivity() {
 
         depthPipeline = DepthPipelineController(
             context = applicationContext,
-            onDepthReady = { colorFrame, depthMap ->
-                previewRenderer.submitFrame(colorFrame, depthMap)
-                externalPresentation?.submitFrame(colorFrame, depthMap)
+            onColorReady = { colorFrame ->
+                previewRenderer.submitColorFrame(colorFrame)
+                externalPresentation?.submitColorFrame(colorFrame)
+            },
+            onDepthReady = { depthMap ->
+                previewRenderer.submitDepthMap(depthMap)
+                externalPresentation?.submitDepthMap(depthMap)
                 telemetryState.update {
                     it.copy(
                         inferenceTimeMs = depthMap.inferenceTimeMs,
@@ -176,6 +181,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             settingsRepository.settingsFlow.collect { loaded ->
                 settingsState.value = loaded
+                ScreenCaptureService.cropYFraction = loaded.mirrorCropY
                 previewRenderer.updateSettings(loaded)
                 externalPresentation?.updateSettings(loaded)
                 modelDownloaded = ModelCatalog.isModelAvailable(applicationContext, loaded.modelId)
@@ -241,6 +247,7 @@ class MainActivity : ComponentActivity() {
                     isModelDownloaded = modelDownloaded,
                     onSettingsChange = { updated ->
                         settingsState.value = updated
+                        ScreenCaptureService.cropYFraction = updated.mirrorCropY
                         previewRenderer.updateSettings(updated)
                         externalPresentation?.updateSettings(updated)
                         modelDownloaded = ModelCatalog.isModelAvailable(applicationContext, updated.modelId)

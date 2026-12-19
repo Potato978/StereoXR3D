@@ -2,7 +2,7 @@ package com.stereoxr.depth3d.core.model
 
 enum class AppMode(val label: String) {
     BROWSER("Web Stream"),
-    SCREEN_CAPTURE("Screen Capture"),
+    SCREEN_CAPTURE("Mirror Mode"),
     LOCAL_PLAYER("Local Media")
 }
 
@@ -16,7 +16,7 @@ enum class DepthModelId(
         displayName = "Depth Anything V2 Small (INT8)",
         shortName = "DA-V2 INT8",
         fileName = "depth_anything_v2_vits_int8.onnx",
-        defaultInputSize = 384
+        defaultInputSize = 252 // Multiple of DINOv2 patch size 14 (18 * 14)
     ),
     MIDAS_V21_SMALL(
         displayName = "MiDaS v2.1 Small",
@@ -38,9 +38,9 @@ enum class SbsOutputMode(val label: String, val outputWidth: Int, val outputHeig
 }
 
 enum class AspectRatioMode(val label: String, val shaderValue: Int) {
+    FILL_16_9("16:9 Fill", 2),
     FIT("Fit (Auto)", 0),
-    LOCK_16_9("16:9", 1),
-    STRETCH("Stretch", 2)
+    LOCK_16_9("16:9 Crop", 1)
 }
 
 enum class StereoInputFormat(val label: String, val shaderMode: Int) {
@@ -62,15 +62,16 @@ data class StereoSettings(
     val modelId: DepthModelId = DepthModelId.DEPTH_ANYTHING_V2_SMALL_INT8,
     val delegate: HardwareDelegate = HardwareDelegate.NPU_QNN_NNAPI,
     val targetFps: Int = 30,
-    val inferenceResolution: Int = 384,
-    val temporalSmoothing: Float = 0.65f,
+    val inferenceResolution: Int = 252, // Multiple of 14 for DA-V2; MiDaS uses 256 natively
+    val temporalSmoothing: Float = 0.55f,
     val invertDepth: Boolean = false,
-    val edgeBlurStrength: Float = 0.45f,
-    val depthStrengthPercent: Float = 100f, // 0% to 200%
+    val edgeBlurStrength: Float = 0.35f,
+    val depthStrengthPercent: Float = 115f, // 0% to 200% (stronger visible default)
     val convergence: Float = 0.0f,          // -0.5 to 0.5
     val stereoShift: Float = 0.0f,          // -0.15 to 0.15 alignment shift for SBS/OU
+    val mirrorCropY: Float = 0.5f,          // 0.0 = Top, 0.5 = Center, 1.0 = Bottom (16:9 crop)
     val swapEyes: Boolean = false,
-    val aspectMode: AspectRatioMode = AspectRatioMode.FIT,
+    val aspectMode: AspectRatioMode = AspectRatioMode.FILL_16_9,
     val inputFormat: StereoInputFormat = StereoInputFormat.AUTO,
     val sbsOutputMode: SbsOutputMode = SbsOutputMode.HALF_SBS,
     val bypassAiForNativeSbs: Boolean = false,

@@ -39,6 +39,7 @@ class SettingsRepository(private val context: Context) {
         val DEPTH_STRENGTH = floatPreferencesKey("depth_strength")
         val CONVERGENCE = floatPreferencesKey("convergence")
         val STEREO_SHIFT = floatPreferencesKey("stereo_shift")
+        val MIRROR_CROP_Y = floatPreferencesKey("mirror_crop_y")
         val SWAP_EYES = booleanPreferencesKey("swap_eyes")
         val ASPECT_MODE = stringPreferencesKey("aspect_mode")
         val INPUT_FORMAT = stringPreferencesKey("input_format")
@@ -62,15 +63,16 @@ class SettingsRepository(private val context: Context) {
             modelId = prefs[Keys.MODEL_ID].toEnumOrDefault(DepthModelId.DEPTH_ANYTHING_V2_SMALL_INT8),
             delegate = prefs[Keys.DELEGATE].toEnumOrDefault(HardwareDelegate.NPU_QNN_NNAPI),
             targetFps = prefs[Keys.TARGET_FPS] ?: 30,
-            inferenceResolution = prefs[Keys.INFERENCE_RES] ?: 384,
-            temporalSmoothing = prefs[Keys.TEMPORAL_SMOOTHING] ?: 0.65f,
+            inferenceResolution = prefs[Keys.INFERENCE_RES] ?: 252,
+            temporalSmoothing = prefs[Keys.TEMPORAL_SMOOTHING] ?: 0.55f,
             invertDepth = prefs[Keys.INVERT_DEPTH] ?: false,
-            edgeBlurStrength = prefs[Keys.EDGE_BLUR] ?: 0.45f,
-            depthStrengthPercent = prefs[Keys.DEPTH_STRENGTH] ?: 100f,
+            edgeBlurStrength = prefs[Keys.EDGE_BLUR] ?: 0.35f,
+            depthStrengthPercent = prefs[Keys.DEPTH_STRENGTH] ?: 115f,
             convergence = prefs[Keys.CONVERGENCE] ?: 0.0f,
             stereoShift = prefs[Keys.STEREO_SHIFT] ?: 0.0f,
+            mirrorCropY = prefs[Keys.MIRROR_CROP_Y] ?: 0.5f,
             swapEyes = prefs[Keys.SWAP_EYES] ?: false,
-            aspectMode = prefs[Keys.ASPECT_MODE].toEnumOrDefault(AspectRatioMode.FIT),
+            aspectMode = prefs[Keys.ASPECT_MODE].toEnumOrDefault(AspectRatioMode.FILL_16_9),
             inputFormat = prefs[Keys.INPUT_FORMAT].toEnumOrDefault(StereoInputFormat.AUTO),
             sbsOutputMode = prefs[Keys.SBS_OUTPUT_MODE].toEnumOrDefault(SbsOutputMode.HALF_SBS),
             bypassAiForNativeSbs = prefs[Keys.BYPASS_NATIVE_SBS] ?: false,
@@ -102,6 +104,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.DEPTH_STRENGTH] = settings.depthStrengthPercent
             prefs[Keys.CONVERGENCE] = settings.convergence
             prefs[Keys.STEREO_SHIFT] = settings.stereoShift
+            prefs[Keys.MIRROR_CROP_Y] = settings.mirrorCropY
             prefs[Keys.SWAP_EYES] = settings.swapEyes
             prefs[Keys.ASPECT_MODE] = settings.aspectMode.name
             prefs[Keys.INPUT_FORMAT] = settings.inputFormat.name

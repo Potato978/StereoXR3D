@@ -9,7 +9,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -29,6 +31,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/**
+ * Android 14+ compliant MediaProjection foreground service.
+ * - Uses each single-use MediaProjection consent token exactly once.
+ * - Calls createVirtualDisplay() exactly once per MediaProjection instance.
+ * - Handles onStop() and onCapturedContentResize() cleanly for rotations/app switches.
+ * - Uses WindowMetrics on API 30+ (no deprecated getRealMetrics).
+ * - Center-crops every captured frame to exact 16:9 BEFORE AI depth and GL rendering.
+ */
 class ScreenCaptureService : Service() {
 
     private var mediaProjection: MediaProjection? = null
@@ -38,6 +48,15 @@ class ScreenCaptureService : Service() {
     private var captureHandler: Handler? = null
     private var targetFps: Int = 60
     private var lastFrameEmitMs: Long = 0L
+    private var densityDpi: Int = 320
+    private var virtualDisplayCreated: Boolean = false
+
+    // Reusable bitmaps & rects for zero-alloc 16:9 cropping
+    private var rawBufferBitmap: Bitmap? = null
+    private var crop16x9Bitmap: Bitmap? = null
+    private var crop16x9Canvas: Canvas? = null
+    private val srcRect = Rect()
+    private val dstRect = Rect(0, 0, OUTPUT_WIDTH_16_9, OUTPUT_HEIGHT_16_9)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -84,6 +103,7 @@ class ScreenCaptureService : Service() {
             return
         }
         mediaProjection = projection
+        virtualDisplayCreated = false
 
         val thread = HandlerThread("StereoXRCaptureThread").also { it.start() }
         val handler = Handler(thread.looper)
@@ -95,27 +115,63 @@ class ScreenCaptureService : Service() {
                 stopCapture()
                 stopSelf()
             }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                if (width > 0 && height > 0) {
+                    resizeCaptureSurface(width, height)
+                }
+            }
         }, handler)
 
-        val metrics = DisplayMetrics()
-        val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(metrics)
+        val (rawW, rawH, density) = queryDisplaySizeAndDensity()
+        densityDpi = density
+        val (captureW, captureH) = computeScaledSize(rawW, rawH)
 
-        // Downscale capture slightly for sustained 30/60fps throughput with low thermal load
-        val maxCaptureWidth = 960
-        val scale = (maxCaptureWidth.toFloat() / metrics.widthPixels.coerceAtLeast(1)).coerceAtMost(1f)
-        val width = (metrics.widthPixels * scale).toInt().coerceAtLeast(320)
-        val height = (metrics.heightPixels * scale).toInt().coerceAtLeast(180)
-        val density = metrics.densityDpi
+        val out16x9 = Bitmap.createBitmap(OUTPUT_WIDTH_16_9, OUTPUT_HEIGHT_16_9, Bitmap.Config.ARGB_8888)
+        crop16x9Bitmap = out16x9
+        crop16x9Canvas = Canvas(out16x9)
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val reader = createConfiguredImageReader(captureW, captureH, handler)
         imageReader = reader
+
+        // Android 14+ rule: createVirtualDisplay() may only be called ONCE per MediaProjection instance
+        if (!virtualDisplayCreated) {
+            virtualDisplay = projection.createVirtualDisplay(
+                "StereoXR-Capture",
+                captureW,
+                captureH,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler
+            )
+            virtualDisplayCreated = true
+        }
+        _isRunning.value = true
+    }
+
+    private fun resizeCaptureSurface(contentWidth: Int, contentHeight: Int) {
+        val handler = captureHandler ?: return
+        val vd = virtualDisplay ?: return
+        val (newW, newH) = computeScaledSize(contentWidth, contentHeight)
+        val newReader = createConfiguredImageReader(newW, newH, handler)
+        val oldReader = imageReader
+        imageReader = newReader
+        runCatching {
+            vd.resize(newW, newH, densityDpi)
+            vd.surface = newReader.surface
+        }
+        runCatching { oldReader?.close() }
+    }
+
+    private fun createConfiguredImageReader(width: Int, height: Int, handler: Handler): ImageReader {
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         reader.setOnImageAvailableListener({ imgReader ->
-            val now = SystemClock.elapsedRealtime()
-            val minIntervalMs = (1000L / targetFps).coerceAtLeast(16L)
             val image = imgReader.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
+                val now = SystemClock.elapsedRealtime()
+                val minIntervalMs = (1000L / targetFps).coerceAtLeast(16L)
                 if (now - lastFrameEmitMs < minIntervalMs) {
                     return@setOnImageAvailableListener
                 }
@@ -123,45 +179,84 @@ class ScreenCaptureService : Service() {
 
                 val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
                 val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
+                val pixelStride = plane.pixelStride.coerceAtLeast(1)
                 val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * image.width
-
+                val rowPadding = (rowStride - pixelStride * image.width).coerceAtLeast(0)
                 val paddedWidth = image.width + rowPadding / pixelStride
-                val tempBitmap = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
-                tempBitmap.copyPixelsFromBuffer(buffer)
 
-                val cropped = if (paddedWidth != image.width) {
-                    Bitmap.createBitmap(tempBitmap, 0, 0, image.width, image.height).also {
-                        tempBitmap.recycle()
-                    }
+                val raw = rawBufferBitmap?.takeIf {
+                    !it.isRecycled && it.width == paddedWidth && it.height == image.height
+                } ?: Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888).also {
+                    rawBufferBitmap?.recycle()
+                    rawBufferBitmap = it
+                }
+                buffer.rewind()
+                raw.copyPixelsFromBuffer(buffer)
+
+                // Crop valid region (excluding GPU row padding) to exact 16:9 BEFORE AI depth and GL rendering
+                val srcW = image.width
+                val srcH = image.height
+                val targetAspect = 16f / 9f
+                val srcAspect = srcW.toFloat() / srcH.coerceAtLeast(1).toFloat()
+
+                val cropLeft: Int
+                val cropTop: Int
+                val cropW: Int
+                val cropH: Int
+                if (srcAspect > targetAspect) {
+                    cropH = srcH
+                    cropW = (srcH * targetAspect).toInt().coerceIn(1, srcW)
+                    cropLeft = (srcW - cropW) / 2
+                    cropTop = 0
                 } else {
-                    tempBitmap
+                    cropW = srcW
+                    cropH = (srcW / targetAspect).toInt().coerceIn(1, srcH)
+                    cropLeft = 0
+                    val maxTop = (srcH - cropH).coerceAtLeast(0)
+                    cropTop = (maxTop * cropYFraction.coerceIn(0f, 1f)).toInt()
                 }
 
-                frameListener?.invoke(cropped)
+                srcRect.set(cropLeft, cropTop, cropLeft + cropW, cropTop + cropH)
+                val outBmp = crop16x9Bitmap ?: return@setOnImageAvailableListener
+                val outCanvas = crop16x9Canvas ?: return@setOnImageAvailableListener
+                outCanvas.drawBitmap(raw, srcRect, dstRect, null)
+
+                frameListener?.invoke(outBmp)
             } catch (_: Throwable) {
                 // Ignore transient surface resize frames
             } finally {
                 image.close()
             }
         }, handler)
+        return reader
+    }
 
-        virtualDisplay = projection.createVirtualDisplay(
-            "StereoXR-Capture",
-            width,
-            height,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            handler
-        )
-        _isRunning.value = true
+    private fun queryDisplaySizeAndDensity(): Triple<Int, Int, Int> {
+        val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val density = resources.displayMetrics.densityDpi
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            Triple(bounds.width().coerceAtLeast(320), bounds.height().coerceAtLeast(180), density)
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            Triple(metrics.widthPixels.coerceAtLeast(320), metrics.heightPixels.coerceAtLeast(180), metrics.densityDpi)
+        }
+    }
+
+    private fun computeScaledSize(srcW: Int, srcH: Int): Pair<Int, Int> {
+        val maxEdge = 960
+        val longest = maxOf(srcW, srcH).coerceAtLeast(1)
+        val scale = (maxEdge.toFloat() / longest).coerceAtMost(1f)
+        val w = (srcW * scale).toInt().coerceAtLeast(320)
+        val h = (srcH * scale).toInt().coerceAtLeast(180)
+        return w to h
     }
 
     private fun stopCapture() {
         _isRunning.value = false
+        virtualDisplayCreated = false
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -171,6 +266,11 @@ class ScreenCaptureService : Service() {
         runCatching { captureThread?.quitSafely() }
         captureThread = null
         captureHandler = null
+        rawBufferBitmap?.recycle()
+        rawBufferBitmap = null
+        crop16x9Bitmap?.recycle()
+        crop16x9Bitmap = null
+        crop16x9Canvas = null
     }
 
     override fun onDestroy() {
@@ -217,6 +317,8 @@ class ScreenCaptureService : Service() {
     companion object {
         private const val CHANNEL_ID = "stereoxr_capture_channel"
         private const val NOTIFICATION_ID = 9001
+        private const val OUTPUT_WIDTH_16_9 = 960
+        private const val OUTPUT_HEIGHT_16_9 = 540
 
         const val ACTION_START = "com.stereoxr.depth3d.action.START_CAPTURE"
         const val ACTION_STOP = "com.stereoxr.depth3d.action.STOP_CAPTURE"
@@ -226,6 +328,9 @@ class ScreenCaptureService : Service() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        @Volatile
+        var cropYFraction: Float = 0.5f
 
         @Volatile
         var frameListener: ((Bitmap) -> Unit)? = null

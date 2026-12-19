@@ -22,18 +22,18 @@ class StereoDibrRenderer(
     private val onFpsUpdated: (Float) -> Unit = {}
 ) : GLSurfaceView.Renderer {
 
-    private data class PendingFrame(
-        val colorBitmap: Bitmap,
-        val depthMap: DepthMap
-    )
-
-    private val pendingFrame = AtomicReference<PendingFrame?>(null)
+    private val pendingColor = AtomicReference<Bitmap?>(null)
+    private val pendingDepth = AtomicReference<DepthMap?>(null)
     private val settingsRef = AtomicReference(StereoSettings())
     private val resolvedFormatRef = AtomicReference(StereoInputFormat.AI_2D_TO_3D)
 
     private var program = 0
     private var colorTexId = 0
     private var depthTexId = 0
+    private var colorTexW = 0
+    private var colorTexH = 0
+    private var depthTexW = 0
+    private var depthTexH = 0
     private var depthByteBuffer: ByteBuffer? = null
     private var sourceAspect = 16f / 9f
     private var viewportWidth = 1
@@ -74,12 +74,18 @@ class StereoDibrRenderer(
         resolvedFormatRef.set(format)
     }
 
-    fun submitFrame(colorBitmap: Bitmap, depthMap: DepthMap) {
-        pendingFrame.set(PendingFrame(colorBitmap, depthMap))
+    /** Non-blocking latest-frame-wins color submission (runs at full 60fps). */
+    fun submitColorFrame(colorBitmap: Bitmap) {
+        pendingColor.set(colorBitmap)
+    }
+
+    /** Non-blocking latest-depth-wins submission (decoupled from GL render loop). */
+    fun submitDepthMap(depthMap: DepthMap) {
+        pendingDepth.set(depthMap)
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES20.glClearColor(0.02f, 0.03f, 0.05f, 1.0f)
+        GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
         val vert = ShaderLoader.loadRawText(context, R.raw.dibr_vertex)
         val frag = ShaderLoader.loadRawText(context, R.raw.dibr_fragment)
         program = ShaderLoader.linkProgram(vert, frag)
@@ -126,13 +132,16 @@ class StereoDibrRenderer(
         }
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, colorTexId)
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, placeholder, 0)
+        colorTexW = 2
+        colorTexH = 2
         placeholder.recycle()
 
-        val gray = ByteBuffer.allocateDirect(4).apply {
-            put(byteArrayOf(127, 127, 127, 127))
+        val gradient = ByteBuffer.allocateDirect(4).apply {
+            put(byteArrayOf(40, 40, 215.toByte(), 215.toByte()))
             position(0)
         }
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexId)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D,
             0,
@@ -142,8 +151,10 @@ class StereoDibrRenderer(
             0,
             GLES20.GL_LUMINANCE,
             GLES20.GL_UNSIGNED_BYTE,
-            gray
+            gradient
         )
+        depthTexW = 2
+        depthTexH = 2
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -155,12 +166,16 @@ class StereoDibrRenderer(
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val latest = pendingFrame.getAndSet(null)
-        if (latest != null && !latest.colorBitmap.isRecycled) {
-            uploadColorFrame(latest.colorBitmap)
-            uploadDepthMap(latest.depthMap)
-            sourceAspect = latest.colorBitmap.width.toFloat() /
-                latest.colorBitmap.height.coerceAtLeast(1).toFloat()
+        val latestColor = pendingColor.getAndSet(null)
+        if (latestColor != null && !latestColor.isRecycled) {
+            uploadColorFrame(latestColor)
+            sourceAspect = latestColor.width.toFloat() /
+                latestColor.height.coerceAtLeast(1).toFloat()
+        }
+
+        val latestDepth = pendingDepth.getAndSet(null)
+        if (latestDepth != null) {
+            uploadDepthMap(latestDepth)
         }
 
         val s = settingsRef.get()
@@ -194,9 +209,9 @@ class StereoDibrRenderer(
         GLES20.glUniform1i(uAspectModeLoc, s.aspectMode.shaderValue)
         GLES20.glUniform1f(uSourceAspectLoc, sourceAspect)
 
-        // Single eye viewport aspect ratio
-        val eyeAspect = (viewportWidth * 0.5f) / viewportHeight.coerceAtLeast(1).toFloat()
-        GLES20.glUniform1f(uTargetEyeAspectLoc, eyeAspect)
+        // XREAL Air 2 stretches each half of Half-SBS (960x1080) to a full 16:9 eye (1920x1080).
+        // Full-SBS (3840x1080) also has a 16:9 aspect ratio per eye.
+        GLES20.glUniform1f(uTargetEyeAspectLoc, 16f / 9f)
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
@@ -213,7 +228,13 @@ class StereoDibrRenderer(
 
     private fun uploadColorFrame(bitmap: Bitmap) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, colorTexId)
-        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        if (bitmap.width == colorTexW && bitmap.height == colorTexH) {
+            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        } else {
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+            colorTexW = bitmap.width
+            colorTexH = bitmap.height
+        }
     }
 
     private fun uploadDepthMap(depthMap: DepthMap) {
@@ -223,26 +244,46 @@ class StereoDibrRenderer(
             ?: ByteBuffer.allocateDirect(total).also { depthByteBuffer = it }
         buffer.clear()
         val vals = depthMap.values
-        for (i in 0 until total) {
-            val v = if (i < vals.size) vals[i] else 0.5f
-            val byteVal = (v.coerceIn(0f, 1f) * 255f).toInt().toByte()
+        val limit = minOf(total, vals.size)
+        for (i in 0 until limit) {
+            val v = vals[i]
+            val byteVal = (if (v < 0f) 0 else if (v > 1f) 255 else (v * 255f).toInt()).toByte()
             buffer.put(byteVal)
+        }
+        while (buffer.position() < total) {
+            buffer.put(127.toByte())
         }
         buffer.position(0)
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexId)
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D,
-            0,
-            GLES20.GL_LUMINANCE,
-            depthMap.width,
-            depthMap.height,
-            0,
-            GLES20.GL_LUMINANCE,
-            GLES20.GL_UNSIGNED_BYTE,
-            buffer
-        )
+        if (depthMap.width == depthTexW && depthMap.height == depthTexH) {
+            GLES20.glTexSubImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                depthMap.width,
+                depthMap.height,
+                GLES20.GL_LUMINANCE,
+                GLES20.GL_UNSIGNED_BYTE,
+                buffer
+            )
+        } else {
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES20.GL_LUMINANCE,
+                depthMap.width,
+                depthMap.height,
+                0,
+                GLES20.GL_LUMINANCE,
+                GLES20.GL_UNSIGNED_BYTE,
+                buffer
+            )
+            depthTexW = depthMap.width
+            depthTexH = depthMap.height
+        }
     }
 
     companion object {

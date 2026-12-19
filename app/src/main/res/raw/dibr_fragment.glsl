@@ -13,12 +13,12 @@ uniform float uInvertDepth;       // 0.0 or 1.0
 uniform float uSwapEyes;          // 0.0 or 1.0
 uniform int uInputFormatMode;     // 0 = AI 2D->3D DIBR, 1 = Native SBS, 2 = OU->SBS, 3 = 2D Mirror
 uniform float uStereoShift;       // -0.15 to +0.15 horizontal alignment shift for SBS/OU
-uniform int uAspectMode;          // 0 = Fit, 1 = 16:9 Lock, 2 = Stretch
+uniform int uAspectMode;          // 0 = Fit, 1 = 16:9 Lock, 2 = Full-Eye Fill
 uniform float uSourceAspect;      // width / height of source frame
-uniform float uTargetEyeAspect;   // width / height of single eye viewport
+uniform float uTargetEyeAspect;   // Perceived single-eye aspect ratio on glasses (16:9)
 
 float sampleFilteredDepth(vec2 uv) {
-    float radius = 0.002 + uEdgeBlurStrength * 0.014;
+    float radius = 0.003 + uEdgeBlurStrength * 0.012;
     float d0 = texture2D(uDepthTex, clamp(uv, 0.0, 1.0)).r;
     if (uEdgeBlurStrength <= 0.01) {
         return mix(d0, 1.0 - d0, uInvertDepth);
@@ -27,13 +27,14 @@ float sampleFilteredDepth(vec2 uv) {
     float d2 = texture2D(uDepthTex, clamp(uv - vec2(radius, 0.0), 0.0, 1.0)).r;
     float d3 = texture2D(uDepthTex, clamp(uv + vec2(0.0, radius), 0.0, 1.0)).r;
     float d4 = texture2D(uDepthTex, clamp(uv - vec2(0.0, radius), 0.0, 1.0)).r;
-    float d = (d0 * 0.36) + (d1 + d2 + d3 + d4) * 0.16;
+    float d = (d0 * 0.40) + (d1 + d2 + d3 + d4) * 0.15;
     return mix(d, 1.0 - d, uInvertDepth);
 }
 
 vec2 applyAspect(vec2 eyeUv, float effectiveSourceAspect) {
+    // Full-Eye Fill maps the entire 16:9 content across 100% of each eye panel with zero shrinking
     if (uAspectMode == 2) {
-        return eyeUv; // Stretch
+        return eyeUv;
     }
     float desiredAspect = (uAspectMode == 1) ? (16.0 / 9.0) : effectiveSourceAspect;
     if (desiredAspect <= 0.01 || uTargetEyeAspect <= 0.01) {
@@ -55,6 +56,7 @@ void main() {
 
     // Effective eye index (0.0 = left eye, 1.0 = right eye)
     float eyeIndex = mix(isRightHalf, 1.0 - isRightHalf, uSwapEyes);
+    // Opposite horizontal shift per eye for real stereoscopic disparity
     float eyeSign = mix(-1.0, 1.0, eyeIndex);
 
     // Mode 1: Native SBS passthrough with alignment shift
@@ -94,14 +96,15 @@ void main() {
         return;
     }
 
-    // Mode 0: AI 2D -> 3D DIBR warping
+    // Mode 0: AI 2D -> 3D DIBR warping (strong, clear parallax on XREAL Air 2)
     vec2 baseUv = applyAspect(eyeUv, uSourceAspect);
     if (baseUv.x < 0.0 || baseUv.x > 1.0 || baseUv.y < 0.0 || baseUv.y > 1.0) {
         gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
-    float maxShift = 0.022 * uDepthStrength;
+    // 0.036 per eye = ~7.2% total foreground/background separation at 100% intensity
+    float maxShift = 0.036 * uDepthStrength;
     float d0 = sampleFilteredDepth(baseUv);
     float disp0 = (d0 - 0.5 - uConvergence) * maxShift * eyeSign;
     vec2 estUv = clamp(vec2(baseUv.x - disp0, baseUv.y), 0.0, 1.0);
@@ -114,19 +117,12 @@ void main() {
     vec2 clampedUv = clamp(warpedUv, 0.0, 1.0);
     vec4 color = texture2D(uColorTex, clampedUv);
 
-    if (uEdgeBlurStrength > 0.01 && grad > 0.08) {
-        float fillOffset = 0.004 * uEdgeBlurStrength * eyeSign;
+    if (uEdgeBlurStrength > 0.01 && grad > 0.07) {
+        float fillOffset = 0.005 * uEdgeBlurStrength * eyeSign;
         vec4 neighbor = texture2D(uColorTex, clamp(warpedUv + vec2(fillOffset, 0.0), 0.0, 1.0));
-        float blend = clamp((grad - 0.08) * 3.0 * uEdgeBlurStrength, 0.0, 0.65);
+        float blend = clamp((grad - 0.07) * 3.0 * uEdgeBlurStrength, 0.0, 0.6);
         color = mix(color, neighbor, blend);
     }
 
-    float edgeMask = 1.0;
-    if (warpedUv.x < 0.0) {
-        edgeMask = clamp(1.0 + warpedUv.x * 18.0, 0.0, 1.0);
-    } else if (warpedUv.x > 1.0) {
-        edgeMask = clamp(1.0 - (warpedUv.x - 1.0) * 18.0, 0.0, 1.0);
-    }
-
-    gl_FragColor = vec4(color.rgb * edgeMask, 1.0);
+    gl_FragColor = vec4(color.rgb, 1.0);
 }

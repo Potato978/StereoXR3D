@@ -17,6 +17,7 @@ data class ModelDescriptor(
     val downloadUrl: String,
     val approxSizeMb: Int,
     val defaultResolution: Int,
+    val patchSize: Int = 1,
     val mean: FloatArray = floatArrayOf(0.485f, 0.456f, 0.406f),
     val std: FloatArray = floatArrayOf(0.229f, 0.224f, 0.225f)
 )
@@ -30,7 +31,8 @@ object ModelCatalog {
             fileName = "depth_anything_v2_vits_int8.onnx",
             downloadUrl = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx",
             approxSizeMb = 25,
-            defaultResolution = 384
+            defaultResolution = 252, // 18 * 14 (DINOv2 patch size 14)
+            patchSize = 14
         ),
         DepthModelId.MIDAS_V21_SMALL to ModelDescriptor(
             id = DepthModelId.MIDAS_V21_SMALL,
@@ -39,7 +41,8 @@ object ModelCatalog {
             fileName = "midas_v21_small_256.onnx",
             downloadUrl = "https://huggingface.co/Qualcomm/Midas-V2/resolve/main/Midas-V2_float.onnx",
             approxSizeMb = 64,
-            defaultResolution = 256
+            defaultResolution = 256,
+            patchSize = 1
         )
     )
 

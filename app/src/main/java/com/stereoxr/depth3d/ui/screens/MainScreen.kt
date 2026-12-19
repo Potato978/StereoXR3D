@@ -35,6 +35,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -470,6 +472,36 @@ private fun ScreenCaptureModePanel(
                     onClick = { onSettingsChange(settings.copy(captureTargetFps = fps)) },
                     label = { Text("$fps fps", fontSize = 12.sp) }
                 )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val posLabel = when {
+                settings.mirrorCropY < 0.25f -> "Top"
+                settings.mirrorCropY > 0.75f -> "Bottom"
+                else -> "Center"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("16:9 Crop Position (before 3D)", color = XrTextPrimary, fontSize = 12.sp)
+                Text(posLabel, color = XrCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Slider(
+                value = settings.mirrorCropY,
+                onValueChange = { onSettingsChange(settings.copy(mirrorCropY = it)) },
+                valueRange = 0f..1f,
+                colors = SliderDefaults.colors(thumbColor = XrCyan, activeTrackColor = XrCyan)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Top" to 0f, "Center" to 0.5f, "Bottom" to 1f).forEach { (label, frac) ->
+                    FilterChip(
+                        selected = kotlin.math.abs(settings.mirrorCropY - frac) < 0.1f,
+                        onClick = { onSettingsChange(settings.copy(mirrorCropY = frac)) },
+                        label = { Text(label, fontSize = 11.sp) }
+                    )
+                }
             }
         }
 
