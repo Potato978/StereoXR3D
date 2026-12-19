@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.StereoXR3D" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/xr_bg_dark</item>
+        <item name="android:statusBarColor">@color/xr_bg_dark</item>
+        <item name="android:navigationBarColor">@color/xr_bg_dark</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

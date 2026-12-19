@@ -1,0 +1,6 @@
+<resources>
+    <color name="xr_bg_dark">#07090D</color>
+    <color name="xr_surface_dark">#10151E</color>
+    <color name="xr_accent_cyan">#38BDF8</color>
+    <color name="xr_accent_indigo">#818CF8</color>
+</resources>

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">StereoXR 3D</string>
+    <string name="notification_channel_capture">Screen Capture</string>
+    <string name="notification_capture_title">StereoXR 3D Active</string>
+    <string name="notification_capture_text">Converting live screen to Side-by-Side 3D</string>
+    <string name="action_stop">Stop</string>
+</resources>
