@@ -9,6 +9,7 @@ import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -21,19 +22,24 @@ data class XrealUsbSnapshot(
 )
 
 /**
- * Direct USB host helper for XREAL Air 2 / Air 2 Pro / XREAL One glasses (VID 0x3318).
- * Attempts safe MCU display-mode switching between 2D (1920x1080) and 3D SBS (3840x1080)
- * when USB permission is granted, and degrades gracefully with a hardware button hint when
- * USB control isn't permitted or supported on the connected firmware.
+ * Automatic XREAL USB detection & permission controller for XREAL Air / Air 2 / Air 2 Pro /
+ * Air 2 Ultra / XREAL One (VID 0x3318).
+ *
+ * - Automatically calls UsbManager.requestPermission() once per attach when an XREAL device
+ *   is detected without permission.
+ * - Uses ContextCompat.RECEIVER_NOT_EXPORTED for Android 14+ (API 34+) safety.
+ * - Uses explicit PendingIntent with FLAG_MUTABLE on API 31+ as required for USB broadcasts.
  */
 class XrealUsbController(
     private val context: Context,
-    private val onStateChanged: (XrealUsbSnapshot) -> Unit
+    private val onStateChanged: (XrealUsbSnapshot) -> Unit,
+    private val onPermissionNewlyGranted: () -> Unit = {}
 ) : Closeable {
 
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
     private var receiverRegistered = false
     private var pendingMode3d: Boolean? = null
+    private var lastAutoPromptedDeviceName: String? = null
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -42,8 +48,13 @@ class XrealUsbController(
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     val target = pendingMode3d
                     pendingMode3d = null
-                    if (granted && target != null) {
-                        applyDisplayMode(target)
+                    if (granted) {
+                        if (target != null) {
+                            applyDisplayMode(target)
+                        } else {
+                            onStateChanged(snapshot())
+                        }
+                        onPermissionNewlyGranted()
                     } else {
                         onStateChanged(
                             snapshot(
@@ -52,8 +63,12 @@ class XrealUsbController(
                         )
                     }
                 }
-                UsbManager.ACTION_USB_DEVICE_ATTACHED,
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    lastAutoPromptedDeviceName = null
+                    checkAndAutoPrompt()
+                }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    lastAutoPromptedDeviceName = null
                     onStateChanged(snapshot())
                 }
             }
@@ -61,20 +76,47 @@ class XrealUsbController(
     }
 
     fun start() {
-        if (receiverRegistered) return
-        val filter = IntentFilter().apply {
-            addAction(ACTION_USB_PERMISSION)
-            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        if (!receiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(ACTION_USB_PERMISSION)
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            ContextCompat.registerReceiver(
+                context,
+                usbReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            receiverRegistered = true
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        checkAndAutoPrompt()
+    }
+
+    /**
+     * Checks currently connected USB devices and automatically shows the Android USB
+     * permission dialog once if an XREAL headset is attached without permission.
+     */
+    fun checkAndAutoPrompt() {
+        val device = findXrealDevice()
+        if (device == null) {
+            onStateChanged(snapshot())
+            return
+        }
+        val manager = usbManager ?: return
+        if (manager.hasPermission(device)) {
+            onStateChanged(snapshot())
+            return
+        }
+        if (lastAutoPromptedDeviceName != device.deviceName) {
+            lastAutoPromptedDeviceName = device.deviceName
+            requestPermissionForDevice(device, manager)
+            onStateChanged(
+                snapshot(overrideMessage = "Allow USB access to enable 2D / H-SBS / F-SBS switching")
+            )
         } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            context.registerReceiver(usbReceiver, filter)
+            onStateChanged(snapshot())
         }
-        receiverRegistered = true
-        onStateChanged(snapshot())
     }
 
     fun snapshot(overrideMessage: String? = null): XrealUsbSnapshot {
@@ -82,17 +124,17 @@ class XrealUsbController(
         if (device == null) {
             return XrealUsbSnapshot(
                 connected = false,
-                modelName = "Not detected",
-                statusMessage = overrideMessage ?: "Connect XREAL glasses via USB-C (or hold brightness + for 3D SBS)",
+                modelName = "No Glasses",
+                statusMessage = overrideMessage ?: "Plug in XREAL glasses via USB-C",
                 permissionGranted = false
             )
         }
         val granted = usbManager?.hasPermission(device) == true
         val model = describeModel(device)
         val msg = overrideMessage ?: if (granted) {
-            "$model connected (USB control ready)"
+            "$model ready (USB control active)"
         } else {
-            "$model detected (tap 2D/3D to authorize USB switching)"
+            "$model detected (tap a mode to allow USB)"
         }
         return XrealUsbSnapshot(
             connected = true,
@@ -104,30 +146,36 @@ class XrealUsbController(
 
     fun setDisplayMode(enable3dSbs: Boolean): XrealUsbSnapshot {
         val device = findXrealDevice() ?: return snapshot(
-            overrideMessage = "No XREAL USB device found — hold brightness + on glasses to toggle SBS"
+            overrideMessage = "No XREAL USB device — hold brightness + on glasses for SBS"
         )
         val manager = usbManager ?: return snapshot(
-            overrideMessage = "USB Host unavailable — hold brightness + on glasses to toggle SBS"
+            overrideMessage = "USB Host unavailable — hold brightness + on glasses for SBS"
         )
 
         if (!manager.hasPermission(device)) {
             pendingMode3d = enable3dSbs
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_MUTABLE
-            } else {
-                0
-            }
-            val pi = PendingIntent.getBroadcast(
-                context,
-                USB_PERMISSION_REQ_CODE,
-                Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
-                flags
-            )
-            manager.requestPermission(device, pi)
+            requestPermissionForDevice(device, manager)
             return snapshot(overrideMessage = "Requesting USB permission for ${describeModel(device)}...")
         }
 
         return applyDisplayMode(enable3dSbs)
+    }
+
+    private fun requestPermissionForDevice(device: UsbDevice, manager: UsbManager) {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            USB_PERMISSION_REQ_CODE,
+            Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
+            flags
+        )
+        runCatching {
+            manager.requestPermission(device, pi)
+        }
     }
 
     private fun applyDisplayMode(enable3dSbs: Boolean): XrealUsbSnapshot {
@@ -137,7 +185,6 @@ class XrealUsbController(
         val sent = runCatching {
             val connection = manager.openDevice(device) ?: return@runCatching false
             try {
-                // Find an interrupt/bulk OUT endpoint across HID / vendor-specific interfaces
                 for (i in 0 until device.interfaceCount) {
                     val intf = device.getInterface(i)
                     val isCandidate = intf.interfaceClass == UsbConstants.USB_CLASS_HID ||
@@ -168,26 +215,20 @@ class XrealUsbController(
         val msg = if (sent) {
             "Switched ${describeModel(device)} to $modeLabel via USB"
         } else {
-            "USB command unsupported on this firmware — hold brightness + on glasses for $modeLabel"
+            "USB switch ignored by firmware — hold brightness + on glasses for $modeLabel"
         }
         val state = snapshot(overrideMessage = msg)
         onStateChanged(state)
         return state
     }
 
-    /**
-     * Builds a 64-byte XREAL HID display-mode switch report:
-     * byte 0: report magic 0xFD, followed by little-endian length/command for display mode.
-     * Firmware that expects a different protocol safely ignores it and falls back to the
-     * hardware brightness+ button hint.
-     */
     private fun buildDisplayModePacket(enable3dSbs: Boolean): ByteArray {
         val buf = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(0xFD.toByte())
-        buf.put(0x00.toByte()) // CRC placeholder
-        buf.putShort(0x0008.toShort()) // payload length
-        buf.putShort(0x0008.toShort()) // CMD_SET_DISPLAY_MODE
-        buf.put(if (enable3dSbs) 0x03.toByte() else 0x01.toByte()) // 0x03 = SBS 3840x1080, 0x01 = 2D 1920x1080
+        buf.put(0x00.toByte())
+        buf.putShort(0x0008.toShort())
+        buf.putShort(0x0008.toShort())
+        buf.put(if (enable3dSbs) 0x03.toByte() else 0x01.toByte())
         return buf.array()
     }
 
@@ -222,7 +263,6 @@ class XrealUsbController(
         private const val ACTION_USB_PERMISSION = "com.stereoxr.depth3d.action.USB_PERMISSION"
         private const val USB_PERMISSION_REQ_CODE = 5109
 
-        // XREAL (formerly Nreal) USB Vendor ID and known product IDs
         const val XREAL_VENDOR_ID = 0x3318
         const val PID_AIR = 0x0424
         const val PID_AIR_2_ULTRA = 0x0426

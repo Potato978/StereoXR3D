@@ -28,15 +28,20 @@ import com.stereoxr.depth3d.capture.ScreenCaptureService
 import com.stereoxr.depth3d.capture.ShizukuHelper
 import com.stereoxr.depth3d.core.data.SettingsRepository
 import com.stereoxr.depth3d.core.model.DepthModelId
+import com.stereoxr.depth3d.core.model.GlassesDisplayMode
+import com.stereoxr.depth3d.core.model.SbsOutputMode
 import com.stereoxr.depth3d.core.model.StereoInputFormat
 import com.stereoxr.depth3d.core.model.StereoSettings
 import com.stereoxr.depth3d.core.model.TelemetryState
+import com.stereoxr.depth3d.core.model.VideoResumeEntry
 import com.stereoxr.depth3d.core.perf.ThermalMonitor
 import com.stereoxr.depth3d.depth.DepthPipelineController
 import com.stereoxr.depth3d.depth.ModelCatalog
 import com.stereoxr.depth3d.depth.ModelDownloader
 import com.stereoxr.depth3d.gl.SbsPresentation
 import com.stereoxr.depth3d.gl.StereoDibrRenderer
+import com.stereoxr.depth3d.media.LocalLibraryRepository
+import com.stereoxr.depth3d.media.LocalVideoItem
 import com.stereoxr.depth3d.media.LocalVideoPlayerController
 import com.stereoxr.depth3d.media.StereoFormatDetector
 import com.stereoxr.depth3d.media.WebFrameCaptureController
@@ -52,6 +57,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private lateinit var settingsRepository: SettingsRepository
+    private lateinit var libraryRepository: LocalLibraryRepository
     private lateinit var thermalMonitor: ThermalMonitor
     private lateinit var modelDownloader: ModelDownloader
     private lateinit var depthPipeline: DepthPipelineController
@@ -66,8 +72,11 @@ class MainActivity : ComponentActivity() {
     private val settingsState = MutableStateFlow(StereoSettings())
     private val telemetryState = MutableStateFlow(TelemetryState())
     private val recentStreamsState = MutableStateFlow<List<String>>(emptyList())
+    private val continueWatchingState = MutableStateFlow<List<VideoResumeEntry>>(emptyList())
+    private val deviceVideosState = MutableStateFlow<List<LocalVideoItem>>(emptyList())
     private var selectedMediaUri by mutableStateOf<Uri?>(null)
     private var modelDownloaded by mutableStateOf(false)
+    private var hasVideoPermission by mutableStateOf(false)
     private var currentSourceName: String? = null
 
     private val mediaProjectionLauncher = registerForActivityResult(
@@ -92,6 +101,15 @@ class MainActivity : ComponentActivity() {
         launchMediaProjectionPrompt()
     }
 
+    private val videoPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasVideoPermission = granted
+        if (granted) {
+            refreshDeviceLibrary()
+        }
+    }
+
     private val mediaPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -101,7 +119,7 @@ class MainActivity : ComponentActivity() {
             if (mime.startsWith("image/")) {
                 handleStaticImage(uri)
             } else {
-                openVideoWithResume(uri)
+                openVideoWithResume(uri, currentSourceName ?: "Video")
             }
         }
     }
@@ -117,9 +135,15 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         settingsRepository = SettingsRepository(applicationContext)
+        libraryRepository = LocalLibraryRepository(applicationContext)
         thermalMonitor = ThermalMonitor(applicationContext)
         modelDownloader = ModelDownloader(applicationContext)
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+
+        hasVideoPermission = checkVideoLibraryPermission()
+        if (hasVideoPermission) {
+            refreshDeviceLibrary()
+        }
 
         previewRenderer = StereoDibrRenderer(this) { fps ->
             telemetryState.update { it.copy(renderFps = fps) }
@@ -163,15 +187,23 @@ class MainActivity : ComponentActivity() {
             }
         )
 
-        xrealUsbController = XrealUsbController(applicationContext) { usbSnap ->
-            telemetryState.update {
-                it.copy(
-                    xrealUsbConnected = usbSnap.connected,
-                    xrealUsbModelName = usbSnap.modelName,
-                    xrealUsbStatus = usbSnap.statusMessage
-                )
+        xrealUsbController = XrealUsbController(
+            context = applicationContext,
+            onStateChanged = { usbSnap ->
+                telemetryState.update {
+                    it.copy(
+                        xrealUsbConnected = usbSnap.connected,
+                        xrealUsbModelName = usbSnap.modelName,
+                        xrealUsbStatus = usbSnap.statusMessage
+                    )
+                }
+            },
+            onPermissionNewlyGranted = {
+                if (settingsState.value.autoFullSbsOnConnect) {
+                    applyGlassesDisplayMode(GlassesDisplayMode.FULL_SBS)
+                }
             }
-        }
+        )
         xrealUsbController.start()
 
         ScreenCaptureService.frameListener = { frame ->
@@ -196,12 +228,17 @@ class MainActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
+            settingsRepository.continueWatchingFlow.collect { list ->
+                continueWatchingState.value = list
+            }
+        }
+
+        lifecycleScope.launch {
             ScreenCaptureService.isRunning.collect { running ->
                 telemetryState.update { it.copy(isScreenCaptureRunning = running) }
             }
         }
 
-        // Periodic thermal, Shizuku & resume-position persistence
         lifecycleScope.launch {
             while (true) {
                 val thermal = thermalMonitor.currentStatus()
@@ -217,7 +254,9 @@ class MainActivity : ComponentActivity() {
                 if (pb.currentMediaKey.isNotBlank() && pb.positionMs > 2_000L) {
                     settingsRepository.saveVideoResume(
                         mediaKey = pb.currentMediaKey,
+                        title = currentSourceName ?: pb.currentMediaKey.substringAfterLast('/'),
                         positionMs = pb.positionMs,
+                        durationMs = pb.durationMs,
                         format = settingsState.value.inputFormat
                     )
                 }
@@ -234,11 +273,16 @@ class MainActivity : ComponentActivity() {
                 val telemetry by telemetryState.collectAsState()
                 val playback by videoController.playbackState.collectAsState()
                 val recentStreams by recentStreamsState.collectAsState()
+                val continueWatching by continueWatchingState.collectAsState()
+                val deviceVideos by deviceVideosState.collectAsState()
 
                 MainScreen(
                     settings = settings,
                     telemetry = telemetry,
                     playback = playback,
+                    deviceVideos = deviceVideos,
+                    continueWatching = continueWatching,
+                    hasVideoPermission = hasVideoPermission,
                     recentStreams = recentStreams,
                     renderer = previewRenderer,
                     webController = webController,
@@ -259,24 +303,31 @@ class MainActivity : ComponentActivity() {
                             telemetryState.update { it.copy(detectedFormatLabel = updated.inputFormat.label) }
                         }
                     },
-                    onToggleXrealUsbMode = { enable3d ->
-                        val usbSnap = xrealUsbController.setDisplayMode(enable3d)
-                        val updated = settingsState.value.copy(xrealUsb3dMode = enable3d)
-                        settingsState.value = updated
-                        telemetryState.update {
-                            it.copy(
-                                xrealUsbConnected = usbSnap.connected,
-                                xrealUsbModelName = usbSnap.modelName,
-                                xrealUsbStatus = usbSnap.statusMessage,
-                                statusBanner = usbSnap.statusMessage
-                            )
-                        }
-                        lifecycleScope.launch { settingsRepository.save(updated) }
+                    onSelectGlassesDisplayMode = { mode ->
+                        applyGlassesDisplayMode(mode)
                     },
+                    onToggleXrealUsbMode = { enable3d ->
+                        val targetMode = if (enable3d) GlassesDisplayMode.HALF_SBS else GlassesDisplayMode.MONO_2D
+                        applyGlassesDisplayMode(targetMode)
+                    },
+                    onRequestVideoPermission = { requestVideoLibraryPermission() },
                     onStartScreenCapture = { requestScreenCapture() },
                     onStopScreenCapture = { ScreenCaptureService.stop(this) },
                     onPickLocalMedia = {
                         mediaPickerLauncher.launch(arrayOf("video/*", "image/*"))
+                    },
+                    onOpenLibraryVideo = { item ->
+                        currentSourceName = item.title
+                        openVideoWithResume(item.uri, item.title)
+                    },
+                    onResumeEntry = { entry ->
+                        val uri = Uri.parse(entry.mediaKey)
+                        currentSourceName = entry.title
+                        if (entry.mediaKey.startsWith("http://") || entry.mediaKey.startsWith("https://")) {
+                            openNetworkStreamWithResume(entry.mediaKey)
+                        } else {
+                            openVideoWithResume(uri, entry.title)
+                        }
                     },
                     onPlayNetworkStream = { url ->
                         openNetworkStreamWithResume(url)
@@ -288,7 +339,68 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openVideoWithResume(uri: Uri) {
+    override fun onResume() {
+        super.onResume()
+        xrealUsbController.checkAndAutoPrompt()
+        val granted = checkVideoLibraryPermission()
+        if (granted && !hasVideoPermission) {
+            hasVideoPermission = true
+            refreshDeviceLibrary()
+        }
+    }
+
+    private fun applyGlassesDisplayMode(mode: GlassesDisplayMode) {
+        val enable3d = mode != GlassesDisplayMode.MONO_2D
+        val outputMode = if (mode == GlassesDisplayMode.FULL_SBS) {
+            SbsOutputMode.FULL_SBS
+        } else {
+            SbsOutputMode.HALF_SBS
+        }
+        val usbSnap = xrealUsbController.setDisplayMode(enable3d)
+        val updated = settingsState.value.copy(
+            glassesDisplayMode = mode,
+            sbsOutputMode = outputMode,
+            xrealUsb3dMode = enable3d
+        )
+        settingsState.value = updated
+        previewRenderer.updateSettings(updated)
+        externalPresentation?.updateSettings(updated)
+        telemetryState.update {
+            it.copy(
+                xrealUsbConnected = usbSnap.connected,
+                xrealUsbModelName = usbSnap.modelName,
+                xrealUsbStatus = usbSnap.statusMessage,
+                statusBanner = usbSnap.statusMessage
+            )
+        }
+        lifecycleScope.launch { settingsRepository.save(updated) }
+    }
+
+    private fun checkVideoLibraryPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestVideoLibraryPermission() {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        videoPermissionLauncher.launch(perm)
+    }
+
+    private fun refreshDeviceLibrary() {
+        lifecycleScope.launch {
+            deviceVideosState.value = libraryRepository.loadDeviceVideos()
+        }
+    }
+
+    private fun openVideoWithResume(uri: Uri, title: String) {
         lifecycleScope.launch {
             val saved = settingsRepository.loadVideoResume(uri.toString())
             if (saved != null && saved.inputFormat != StereoInputFormat.AUTO) {
@@ -299,7 +411,8 @@ class MainActivity : ComponentActivity() {
             }
             selectedMediaUri = uri
             videoController.loadUri(uri, startPositionMs = saved?.positionMs ?: 0L)
-            applyDetectedFormat(uri.lastPathSegment ?: uri.toString(), 0, 0)
+            applyDetectedFormat(title, 0, 0)
+            telemetryState.update { it.copy(statusBanner = "Playing: $title") }
         }
     }
 
@@ -396,6 +509,9 @@ class MainActivity : ComponentActivity() {
                 externalPresentation = SbsPresentation(this, xrDisplay).apply {
                     show()
                     updateSettings(settingsState.value)
+                }
+                if (settingsState.value.autoFullSbsOnConnect) {
+                    applyGlassesDisplayMode(GlassesDisplayMode.FULL_SBS)
                 }
             }
             telemetryState.update {

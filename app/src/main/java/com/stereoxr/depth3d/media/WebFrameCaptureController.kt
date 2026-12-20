@@ -9,13 +9,14 @@ import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 
 /**
  * Configures WebView for streaming sites (Crunchyroll, YouTube, etc.) with persistent login
- * cookies, desktop-site user agent toggle, fullscreen video hook (WebChromeClient), and
- * throttled canvas frame capture into the 3D depth pipeline.
+ * cookies, desktop-site user agent toggle, fullscreen video hook (WebChromeClient),
+ * one-tap Clear Cookies & Site Data, and throttled frame capture into the 3D depth pipeline.
  */
 class WebFrameCaptureController(
     private val onFrameCaptured: (Bitmap) -> Unit,
@@ -92,6 +93,19 @@ class WebFrameCaptureController(
         val webView = attachedWebView ?: return
         webView.settings.userAgentString = if (enableDesktop) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
         webView.reload()
+    }
+
+    fun clearCookiesAndSiteData() {
+        CookieManager.getInstance().apply {
+            removeAllCookies(null)
+            flush()
+        }
+        WebStorage.getInstance().deleteAllData()
+        attachedWebView?.apply {
+            clearCache(true)
+            clearHistory()
+            reload()
+        }
     }
 
     fun startCapture(fps: Int) {

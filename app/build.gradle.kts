@@ -4,6 +4,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val signingStoreFilePath: String? = System.getenv("SIGNING_STORE_FILE")
+val signingStorePassword: String? = System.getenv("SIGNING_STORE_PASSWORD")
+val signingKeyAlias: String? = System.getenv("SIGNING_KEY_ALIAS")
+val signingKeyPassword: String? = System.getenv("SIGNING_KEY_PASSWORD")
+
+val hasPersistentSigning: Boolean = !signingStoreFilePath.isNullOrBlank() &&
+    !signingStorePassword.isNullOrBlank() &&
+    !signingKeyAlias.isNullOrBlank() &&
+    !signingKeyPassword.isNullOrBlank() &&
+    file(signingStoreFilePath).exists()
+
 android {
     namespace = "com.stereoxr.depth3d"
     compileSdk = 35
@@ -12,8 +23,8 @@ android {
         applicationId = "com.stereoxr.depth3d"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 7
+        versionName = "1.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -25,6 +36,17 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasPersistentSigning) {
+            create("ciSigned") {
+                storeFile = file(signingStoreFilePath!!)
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -32,10 +54,16 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("ciSigned")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"
             isDebuggable = true
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("ciSigned")
+            }
         }
     }
 

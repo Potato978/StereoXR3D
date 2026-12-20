@@ -12,6 +12,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.stereoxr.depth3d.core.model.AppMode
 import com.stereoxr.depth3d.core.model.AspectRatioMode
 import com.stereoxr.depth3d.core.model.DepthModelId
+import com.stereoxr.depth3d.core.model.GlassesDisplayMode
 import com.stereoxr.depth3d.core.model.HardwareDelegate
 import com.stereoxr.depth3d.core.model.SbsOutputMode
 import com.stereoxr.depth3d.core.model.StereoInputFormat
@@ -44,6 +45,8 @@ class SettingsRepository(private val context: Context) {
         val ASPECT_MODE = stringPreferencesKey("aspect_mode")
         val INPUT_FORMAT = stringPreferencesKey("input_format")
         val SBS_OUTPUT_MODE = stringPreferencesKey("sbs_output_mode")
+        val GLASSES_DISPLAY_MODE = stringPreferencesKey("glasses_display_mode")
+        val AUTO_FULL_SBS = booleanPreferencesKey("auto_full_sbs")
         val BYPASS_NATIVE_SBS = booleanPreferencesKey("bypass_native_sbs")
         val SHOW_HUD = booleanPreferencesKey("show_hud")
         val SHOW_GLASS_INFO = booleanPreferencesKey("show_glass_info")
@@ -59,8 +62,8 @@ class SettingsRepository(private val context: Context) {
 
     val settingsFlow: Flow<StereoSettings> = context.stereoDataStore.data.map { prefs ->
         StereoSettings(
-            activeMode = prefs[Keys.ACTIVE_MODE].toEnumOrDefault(AppMode.BROWSER),
-            modelId = prefs[Keys.MODEL_ID].toEnumOrDefault(DepthModelId.DEPTH_ANYTHING_V2_SMALL_INT8),
+            activeMode = prefs[Keys.ACTIVE_MODE].toEnumOrDefault(AppMode.LIBRARY),
+            modelId = prefs[Keys.MODEL_ID].toEnumOrDefault(DepthModelId.MIDAS_V21_SMALL),
             delegate = prefs[Keys.DELEGATE].toEnumOrDefault(HardwareDelegate.NPU_QNN_NNAPI),
             targetFps = prefs[Keys.TARGET_FPS] ?: 30,
             inferenceResolution = prefs[Keys.INFERENCE_RES] ?: 252,
@@ -75,6 +78,8 @@ class SettingsRepository(private val context: Context) {
             aspectMode = prefs[Keys.ASPECT_MODE].toEnumOrDefault(AspectRatioMode.FILL_16_9),
             inputFormat = prefs[Keys.INPUT_FORMAT].toEnumOrDefault(StereoInputFormat.AUTO),
             sbsOutputMode = prefs[Keys.SBS_OUTPUT_MODE].toEnumOrDefault(SbsOutputMode.HALF_SBS),
+            glassesDisplayMode = prefs[Keys.GLASSES_DISPLAY_MODE].toEnumOrDefault(GlassesDisplayMode.HALF_SBS),
+            autoFullSbsOnConnect = prefs[Keys.AUTO_FULL_SBS] ?: false,
             bypassAiForNativeSbs = prefs[Keys.BYPASS_NATIVE_SBS] ?: false,
             showPerformanceHud = prefs[Keys.SHOW_HUD] ?: true,
             showGlassInfoOverlay = prefs[Keys.SHOW_GLASS_INFO] ?: false,
@@ -89,6 +94,10 @@ class SettingsRepository(private val context: Context) {
 
     val recentStreamsFlow: Flow<List<String>> = context.stereoDataStore.data.map { prefs ->
         decodeStringList(prefs[Keys.RECENT_STREAMS_JSON])
+    }
+
+    val continueWatchingFlow: Flow<List<VideoResumeEntry>> = context.stereoDataStore.data.map { prefs ->
+        decodeResumeList(prefs[Keys.RESUME_MAP_JSON])
     }
 
     suspend fun save(settings: StereoSettings) {
@@ -109,6 +118,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.ASPECT_MODE] = settings.aspectMode.name
             prefs[Keys.INPUT_FORMAT] = settings.inputFormat.name
             prefs[Keys.SBS_OUTPUT_MODE] = settings.sbsOutputMode.name
+            prefs[Keys.GLASSES_DISPLAY_MODE] = settings.glassesDisplayMode.name
+            prefs[Keys.AUTO_FULL_SBS] = settings.autoFullSbsOnConnect
             prefs[Keys.BYPASS_NATIVE_SBS] = settings.bypassAiForNativeSbs
             prefs[Keys.SHOW_HUD] = settings.showPerformanceHud
             prefs[Keys.SHOW_GLASS_INFO] = settings.showGlassInfoOverlay
@@ -121,13 +132,21 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun saveVideoResume(mediaKey: String, positionMs: Long, format: StereoInputFormat) {
+    suspend fun saveVideoResume(
+        mediaKey: String,
+        title: String,
+        positionMs: Long,
+        durationMs: Long,
+        format: StereoInputFormat
+    ) {
         if (mediaKey.isBlank()) return
         context.stereoDataStore.edit { prefs ->
             val obj = runCatching { JSONObject(prefs[Keys.RESUME_MAP_JSON] ?: "{}") }
                 .getOrDefault(JSONObject())
             val entry = JSONObject().apply {
+                put("title", title.ifBlank { mediaKey.substringAfterLast('/') })
                 put("pos", positionMs.coerceAtLeast(0L))
+                put("dur", durationMs.coerceAtLeast(0L))
                 put("fmt", format.name)
                 put("ts", System.currentTimeMillis())
             }
@@ -145,7 +164,10 @@ class SettingsRepository(private val context: Context) {
             if (!obj.has(mediaKey)) return null
             val entry = obj.getJSONObject(mediaKey)
             VideoResumeEntry(
+                mediaKey = mediaKey,
+                title = entry.optString("title", mediaKey.substringAfterLast('/')),
                 positionMs = entry.optLong("pos", 0L),
+                durationMs = entry.optLong("dur", 0L),
                 inputFormat = entry.optString("fmt", StereoInputFormat.AUTO.name)
                     .toEnumOrDefault(StereoInputFormat.AUTO),
                 updatedAtMs = entry.optLong("ts", 0L)
@@ -166,6 +188,31 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    private fun decodeResumeList(json: String?): List<VideoResumeEntry> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val obj = JSONObject(json)
+            val list = mutableListOf<VideoResumeEntry>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val entry = obj.optJSONObject(key) ?: continue
+                list.add(
+                    VideoResumeEntry(
+                        mediaKey = key,
+                        title = entry.optString("title", key.substringAfterLast('/')),
+                        positionMs = entry.optLong("pos", 0L),
+                        durationMs = entry.optLong("dur", 0L),
+                        inputFormat = entry.optString("fmt", StereoInputFormat.AUTO.name)
+                            .toEnumOrDefault(StereoInputFormat.AUTO),
+                        updatedAtMs = entry.optLong("ts", 0L)
+                    )
+                )
+            }
+            list.sortedByDescending { it.updatedAtMs }.take(MAX_CONTINUE_WATCHING)
+        }.getOrDefault(emptyList())
+    }
+
     private fun decodeStringList(json: String?): List<String> {
         if (json.isNullOrBlank()) return emptyList()
         return runCatching {
@@ -181,5 +228,6 @@ class SettingsRepository(private val context: Context) {
 
     companion object {
         private const val MAX_RECENT_STREAMS = 8
+        private const val MAX_CONTINUE_WATCHING = 10
     }
 }
